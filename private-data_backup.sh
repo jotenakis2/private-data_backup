@@ -13,7 +13,7 @@
 #   private-data_backup.sh timer-add PROFIL hebdomadaire JOUR HH:MM
 #   private-data_backup.sh timer-list | timer-remove PROFIL | timer-run PROFIL
 #   private-data_backup.sh timer-shutdown-enable | timer-shutdown-disable
-#   private-data_backup.sh backup-pending [--shutdown]
+#   private-data_backup.sh backup-pending [--shutdown|--session-end]
 #   private-data_backup.sh timer-linger
 #   private-data_backup.sh help | --version
 #
@@ -132,6 +132,7 @@ SESSION_UNIT_NAME="${SCRIPTNAME}-session.service"
 EXTINCTION_SET=0
 EXTINCTION_VAL=0
 SHUTDOWN_RUN=0
+SESSION_END=0
 NOTIFY_ENABLED="${PRIVATE_BACKUP_NOTIFY:-1}"
 SNAPSHOT_MODE="auto"
 
@@ -1294,7 +1295,7 @@ _usage() {
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "timer-sync" "${r}" "${d}" "" "${r}" "régénérer le service des planifications"
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "timer-shutdown-enable" "${r}" "${d}" "" "${r}" "installer le service d'extinction (root)"
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "timer-shutdown-disable" "${r}" "${d}" "" "${r}" "retirer le service d'extinction (root)"
-	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "backup-pending" "${r}" "${d}" "[--shutdown]" "${r}" "sauvegarder les profils reportés"
+	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "backup-pending" "${r}" "${d}" "[--shutdown|--session-end]" "${r}" "sauvegarder les profils reportés"
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "timer-linger" "${r}" "${d}" "" "${r}" "autoriser les timers hors session (root)"
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "profile-add" "${r}" "${d}" "NOM DOSSIER [BINAIRE] [EXCL]" "${r}" "ajouter ou modifier un profil"
 	printf '  %b%-20s%b %b%-30s%b %s\n' "${g}" "profile-remove" "${r}" "${d}" "NOM" "${r}" "retirer un profil"
@@ -2841,7 +2842,10 @@ _session_unit_installed() {
 }
 
 # Fin de session graphique (déconnexion) : le gestionnaire utilisateur reste
-# vivant avec linger, mais graphical-session.target s'arrête.
+# vivant avec linger, mais graphical-session.target s'arrête. Le drapeau
+# --session-end neutralise la sauvegarde si un arrêt système est en cours :
+# c'est alors le service système (ordonné avant la mort de la session et la
+# coupure réseau) qui s'en charge.
 _session_unit_lines() {
 	local script="" cfg=""
 	script="$(_systemd_quote "${SELF_PATH}")" || {
@@ -2864,7 +2868,7 @@ _session_unit_lines() {
 		"Type=oneshot" \
 		"RemainAfterExit=yes" \
 		"ExecStart=/bin/true" \
-		"ExecStop=${script}${cfg:+ --config ${cfg}} backup-pending --shutdown" \
+		"ExecStop=${script}${cfg:+ --config ${cfg}} backup-pending --session-end" \
 		"Environment=PRIVATE_BACKUP_LOCK_WAIT=7200" \
 		"Environment=PRIVATE_BACKUP_STRICT_SKIP=1" \
 		"TimeoutStopSec=infinity" \
@@ -3370,12 +3374,37 @@ timer_list() {
 	return 0
 }
 
+# Un arrêt/extinction est-il en cours ? À la fin de session, ce test évite de
+# lancer une seconde sauvegarde pendant l'extinction : user@.service a un
+# timeout d'arrêt court (5 s sur Omarchy), la sauvegarde serait tuée en pleine
+# écriture NFS et laisserait /home et le NAS occupés (démontages en échec,
+# extinction bloquée). Le service système, lui, tourne ordonné avant l'arrêt
+# de la session et du réseau.
+_system_shutting_down() {
+	local state="" jobs=""
+	state="$("${SYSTEMCTL_BIN}" is-system-running 2>/dev/null)" || true
+	[[ ${state} == "stopping" ]] && return 0
+	jobs="$("${SYSTEMCTL_BIN}" list-jobs --no-legend 2>/dev/null)" || jobs=""
+	if grep -qE '^(shutdown|poweroff|reboot|halt|kexec)\.target[[:space:]]+start' <<<"${jobs}"; then
+		return 0
+	fi
+	state="$("${SYSTEMCTL_BIN}" --user is-system-running 2>/dev/null)" || true
+	[[ ${state} == "stopping" ]] && return 0
+	return 1
+}
+
 # Exécute les sauvegardes marquées « à l'extinction ».
 # --shutdown : attend la fermeture de l'application (sans limite) au lieu
 # d'abandonner ; utilisé par le service système d'extinction.
+# --session-end : utilisé à la fin de session ; ne fait rien si un arrêt
+# système est déjà en cours (c'est alors le service système qui sauvegarde).
 backup_pending() {
 	local -a noms=()
 	local name="" cmd="" r=0 rc=0 done_count=0
+	if ((SESSION_END == 1)) && _system_shutting_down; then
+		_INFO "arrêt système en cours — la sauvegarde d'extinction est laissée au service système"
+		return 0
+	fi
 	mapfile -t noms < <(_pending_list || true)
 	if ((${#noms[@]} == 0)); then
 		_INFO "aucune sauvegarde en attente d'extinction"
@@ -3429,8 +3458,9 @@ backup_pending() {
 
 # Contenu du service système exécuté à l'extinction.
 _shutdown_unit_lines() {
-	local user="" group="" uid="" home="" state="" cfg="" script="" nas="" mount_unit="" after=""
-	local env_home="" env_runtime="" env_state=""
+	local user="" group="" uid="" home="" state="" cfg="" script="" nas="" mount_unit=""
+	local env_home="" env_runtime="" env_state="" before="" condition=""
+	local -a lines=()
 	user="$(_timer_user)"
 	group="$(id -gn "${user}" 2>/dev/null)" || group="${user}"
 	uid="$(id -u "${user}" 2>/dev/null)" || uid="${UID}"
@@ -3456,32 +3486,55 @@ _shutdown_unit_lines() {
 	if [[ -n ${nas} ]] && command -v systemd-escape >/dev/null 2>&1; then
 		mount_unit="$(systemd-escape -p --suffix=mount "${nas}" 2>/dev/null)" || mount_unit=""
 	fi
-	after="After=user@${uid}.service user-runtime-dir@${uid}.service"
-	[[ -n ${mount_unit} ]] && after="${after} ${mount_unit}"
+	# À l'extinction, systemd inverse l'ordre des dépendances : « After=X »
+	# placerait ce service APRÈS l'arrêt de X (c'est le défaut d'origine : la
+	# session et /run/user/<uid> étaient déjà détruits, d'où l'échec du verrou).
+	# « Before= » le fait tourner pendant que la session, /run/user/<uid>, le
+	# NAS et le réseau sont encore disponibles.
+	before="Before=shutdown.target umount.target"
+	before="${before} user@${uid}.service user-runtime-dir@${uid}.service"
+	before="${before} network.target NetworkManager.service iwd.service"
+	if [[ -n ${mount_unit} ]]; then
+		before="${before} ${mount_unit}"
+	fi
+	condition=""
+	if [[ -n ${nas} && ${nas} != *[[:space:]]* ]]; then
+		condition="ConditionPathIsMountPoint=${nas}"
+	fi
 
-	printf '%s\n' \
-		"[Unit]" \
-		"Description=Sauvegardes private-data_backup en attente (extinction)" \
-		"DefaultDependencies=no" \
-		"${after}" \
-		"Before=shutdown.target" \
-		"" \
-		"[Service]" \
-		"Type=oneshot" \
-		"User=${user}" \
-		"Group=${group}" \
-		"Environment=${env_home}" \
-		"Environment=${env_runtime}" \
-		"Environment=${env_state}" \
-		"Environment=PRIVATE_BACKUP_LOCK_WAIT=7200" \
-		"Environment=PRIVATE_BACKUP_STRICT_SKIP=1" \
-		"ExecStart=${script}${cfg:+ --config ${cfg}} backup-pending --shutdown" \
-		"TimeoutStartSec=infinity" \
-		"Nice=10" \
-		"IOSchedulingClass=idle" \
-		"" \
-		"[Install]" \
+	lines=(
+		"[Unit]"
+		"Description=Sauvegardes private-data_backup en attente (extinction)"
+		"DefaultDependencies=no"
+	)
+	if [[ -n ${condition} ]]; then
+		lines+=("${condition}")
+	fi
+	lines+=(
+		"${before}"
+		""
+		"[Service]"
+		"Type=oneshot"
+		"User=${user}"
+		"Group=${group}"
+		"Environment=${env_home}"
+		"Environment=${env_runtime}"
+		"Environment=${env_state}"
+		"Environment=PRIVATE_BACKUP_STRICT_SKIP=1"
+		# Attente du verrou bornée : un autre profil en cours ne doit pas
+		# immobiliser l'extinction au-delà du garde-fou de temps.
+		"Environment=PRIVATE_BACKUP_LOCK_WAIT=60"
+		"ExecStart=${script}${cfg:+ --config ${cfg}} backup-pending --shutdown"
+		# Garde-fou : au-delà de 3 min (NAS muet, transfert bloqué…), systemd
+		# arrête le service et la procédure d'extinction continue.
+		"TimeoutStartSec=180"
+		"Nice=10"
+		"IOSchedulingClass=idle"
+		""
+		"[Install]"
 		"WantedBy=shutdown.target"
+	)
+	printf '%s\n' "${lines[@]}"
 	_log "service d'extinction : NAS=${nas}"
 	return 0
 }
@@ -4111,6 +4164,7 @@ main() {
 		--extinction)    EXTINCTION_SET=1; EXTINCTION_VAL=1 ;;
 		--no-extinction) EXTINCTION_SET=1; EXTINCTION_VAL=0 ;;
 		--shutdown)      SHUTDOWN_RUN=1 ;;
+		--session-end)   SESSION_END=1 ;;
 		--archive)       shift; ARCHIVE_FILE="${1:-}" ;;
 		--plan)          shift; PLAN_FILE="${1:-}" ;;
 		--plan=*)        PLAN_FILE="${1#*=}" ;;
@@ -4164,6 +4218,14 @@ main() {
 
 	if ((SHUTDOWN_RUN == 1)) && [[ ${cmd} != "backup-pending" ]]; then
 		_ERR "--shutdown ne s'utilise qu'avec backup-pending"
+		return 2
+	fi
+	if ((SESSION_END == 1)) && [[ ${cmd} != "backup-pending" ]]; then
+		_ERR "--session-end ne s'utilise qu'avec backup-pending"
+		return 2
+	fi
+	if ((SESSION_END == 1)) && ((SHUTDOWN_RUN == 1)); then
+		_ERR "--session-end et --shutdown sont incompatibles"
 		return 2
 	fi
 	if ((EXTINCTION_SET == 1)) && [[ ${cmd} != "timer-add" ]]; then

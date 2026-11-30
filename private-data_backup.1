@@ -1,7 +1,7 @@
 .\" ===========================================================================
 .\" private-data_backup — page de manuel
 .\" ===========================================================================
-.TH PRIVATE-DATA_BACKUP 1 "9 novembre 2026" "private-data_backup 1.4" "Commandes utilisateur"
+.TH PRIVATE-DATA_BACKUP 1 "30 novembre 2026" "private-data_backup 1.4" "Commandes utilisateur"
 .SH NOM
 private-data_backup \- sauvegarde et restauration de données privées
 .SH SYNOPSIS
@@ -134,18 +134,30 @@ le service utilisateur
 .I private\-data\_backup\-session.service
 (fin de session graphique) et le service système
 .I private\-data\_backup\-shutdown.service
-(extinction, redémarrage). Les deux exécutent
+(extinction, redémarrage). Le premier exécute
+.B backup-pending \-\-session\-end
+et s'efface si un arrêt système est en cours ; le second exécute
 .B backup-pending \-\-shutdown
-en tant qu'utilisateur et ne sont pas soumis à la limite d'arrêt de session.
+et est ordonné avant l'arrêt de la session, de
+.IR /run/user/UID ,
+du NAS et du réseau. Il est borné par
+.BR TimeoutStartSec=180 .
 .TP
 .B timer-shutdown-disable
 Désactive et supprime ce service système (root).
 .TP
-.B backup-pending \fR[\fB\-\-shutdown\fR]
+.B backup-pending \fR[\fB\-\-shutdown\fR|\fB\-\-session\-end\fR]
 Exécute les sauvegardes reportées. Avec
 .BR \-\-shutdown ,
 attend la fermeture de l'application surveillée (sans limite) avant de
-sauvegarder ; utilisé par le service d'extinction.
+sauvegarder ; utilisé par le service système d'extinction.
+Avec
+.BR \-\-session\-end ,
+ne fait rien si un arrêt système est déjà en cours (job
+.B shutdown/poweroff/reboot.target
+ou état
+.BR stopping ),
+pour laisser la sauvegarde au service système ; utilisé à la fin de session.
 .TP
 .B timer-linger
 Autorise les timers à tourner même sans session ouverte, via

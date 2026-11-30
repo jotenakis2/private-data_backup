@@ -61,7 +61,7 @@ private-data_backup.sh timer-run PROFIL
 private-data_backup.sh timer-sync
 private-data_backup.sh timer-shutdown-enable
 private-data_backup.sh timer-shutdown-disable
-private-data_backup.sh backup-pending [--shutdown]
+private-data_backup.sh backup-pending [--shutdown|--session-end]
 private-data_backup.sh timer-linger
 private-data_backup.sh profile-add NOM DOSSIER [BINAIRE] [EXCLUSIONS]
 private-data_backup.sh profile-remove NOM
@@ -139,20 +139,26 @@ Avec `--extinction` :
    `~/.local/state/private-data_backup/pending/`) et une **notification
    bureau** est envoyée ;
 2. deux services installés une fois avec
-   `private-data_backup.sh timer-shutdown-enable` exécutent
-   `backup-pending --shutdown` : un service utilisateur à la fin de la session
-   graphique (déconnexion), un service système (root via pkexec) à
-   l'extinction et au redémarrage ;
+   `private-data_backup.sh timer-shutdown-enable` : un service utilisateur
+   (`backup-pending --session-end`) à la fin de la session graphique
+   (déconnexion), un service système (root via pkexec,
+   `backup-pending --shutdown`) à l'extinction et au redémarrage ;
 3. s'il reste ouverte, l'application est attendue (jusqu'à sa fermeture,
    sans limite) ; la sauvegarde est ensuite réalisée avec le mode strict ;
 4. en cas de succès l'attente est levée ; sinon elle est conservée pour la
    prochaine extinction.
 
-Le service système tourne en tant qu'utilisateur (`User=`), après l'arrêt du
-gestionnaire de session, et `TimeoutStartSec=infinity` court-circuite la limite
-de 5 s appliquée par Omarchy à l'arrêt de la session. Le service de session
-utilise `PartOf=graphical-session.target` et `TimeoutStopSec=infinity` ; si une
-extinction l'interrompt, le service système reprend l'attente restante.
+Le service système tourne en tant qu'utilisateur (`User=`), mais il est ordonné
+**avant** l'arrêt du gestionnaire de session, de `/run/user/<uid>`, du NAS et du
+réseau (`Before=`) : il dispose donc encore du verrou, du montage NFS et de la
+connexion. Il est borné par `TimeoutStartSec=180` (3 min) : NAS muet ou
+transfert bloqué, systemd arrête la sauvegarde et l'extinction continue.
+Le service de session utilise `PartOf=graphical-session.target` et exécute
+`backup-pending --session-end`, qui ne fait rien si un arrêt système est déjà en
+cours. Sans cette garde, la sauvegarde serait tuée par la limite d'arrêt de 5 s
+qu'Omarchy applique à `user@.service`, en pleine écriture NFS, laissant `/home`
+et le NAS occupés et bloquant l'extinction. Au logout, la sauvegarde s'exécute
+normalement (linger maintient le gestionnaire utilisateur).
 `timer-list` affiche les colonnes `PROCHAINE EXÉCUTION`, `EXTINCTION`
 (`oui`/`non`) et `DERNIER RÉSULTAT`, les profils en attente et l'état des
 services. La TUI ajoute `DERNIER SUCCÈS` (date de la dernière archive réussie
