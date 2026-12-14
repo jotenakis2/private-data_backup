@@ -1,7 +1,7 @@
 .\" ===========================================================================
 .\" private-data_backup — page de manuel
 .\" ===========================================================================
-.TH PRIVATE-DATA_BACKUP 1 "30 novembre 2026" "private-data_backup 1.4" "Commandes utilisateur"
+.TH PRIVATE-DATA_BACKUP 1 "14 décembre 2026" "private-data_backup 1.5" "Commandes utilisateur"
 .SH NOM
 private-data_backup \- sauvegarde et restauration de données privées
 .SH SYNOPSIS
@@ -136,15 +136,23 @@ le service utilisateur
 .I private\-data\_backup\-shutdown.service
 (extinction, redémarrage). Le premier exécute
 .B backup-pending \-\-session\-end
-et s'efface si un arrêt système est en cours ; le second exécute
+et s'efface si un arrêt système est en cours ; le second reste armé pendant la
+session et exécute
 .B backup-pending \-\-shutdown
-et est ordonné avant l'arrêt de la session, de
-.IR /run/user/UID ,
-du NAS et du réseau. Il est borné par
-.BR TimeoutStartSec=180 .
+à l'extinction, après la fermeture de la session et avant l'arrêt du NAS et du
+réseau. Il est borné par
+.BR TimeoutStopSec=180 .
+Quand une sauvegarde est en attente à l'extinction, le splash Plymouth n'est
+pas lancé : l'extinction reste sur la console en mode texte et affiche la
+progression de la sauvegarde. Des conditions systemd sont posées dans
+.IR /etc/systemd/system/plymouth-poweroff.service.d/ ,
+.BR plymouth-reboot.service.d ,
+.B plymouth-halt.service.d
+et
+.BR plymouth-kexec.service.d .
 .TP
 .B timer-shutdown-disable
-Désactive et supprime ce service système (root).
+Désactive et supprime ce service système et les conditions Plymouth (root).
 .TP
 .B backup-pending \fR[\fB\-\-shutdown\fR|\fB\-\-session\-end\fR]
 Exécute les sauvegardes reportées. Avec
@@ -296,6 +304,11 @@ Instance du service créée par systemd pour le timer.
 .TP
 .B /etc/systemd/system/private\-data\_backup\-shutdown.service
 Service système optionnel exécuté à l'extinction (mode extinction).
+.TP
+.B /etc/systemd/system/plymouth\-*.service.d/private\-data\_backup.conf
+Conditions systemd optionnelles (extinction, redémarrage) qui sautent le splash
+Plymouth quand une sauvegarde est en attente, pour laisser la progression sur
+la console.
 .TP
 .B ~/.config/systemd/user/private\-data\_backup\-session.service
 Service utilisateur optionnel exécuté à la fin de la session graphique.

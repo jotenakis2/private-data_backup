@@ -148,11 +148,25 @@ Avec `--extinction` :
 4. en cas de succès l'attente est levée ; sinon elle est conservée pour la
    prochaine extinction.
 
-Le service système tourne en tant qu'utilisateur (`User=`), mais il est ordonné
-**avant** l'arrêt du gestionnaire de session, de `/run/user/<uid>`, du NAS et du
-réseau (`Before=`) : il dispose donc encore du verrou, du montage NFS et de la
-connexion. Il est borné par `TimeoutStartSec=180` (3 min) : NAS muet ou
-transfert bloqué, systemd arrête la sauvegarde et l'extinction continue.
+Le service système tourne en tant qu'utilisateur (`User=`) et reste armé
+pendant la session : à l'extinction, son exécution vient **après** la fermeture
+de la session (donc après la fermeture des applications) mais **avant** l'arrêt
+du NAS et du réseau (`Before=user@.service`, `After=network.target` et le
+montage NFS) : le montage NFS et la connexion sont donc encore disponibles. Si
+le NAS n'est pas monté au moment de l'extinction, la sauvegarde est abandonnée
+et l'attente conservée pour la prochaine extinction. Il est borné par
+`TimeoutStopSec=180` (3 min) : NAS muet ou transfert bloqué, systemd arrête la
+sauvegarde et l'extinction continue. Un service d'extinction installé par une
+version antérieure est signalé comme obsolète par `timer-list` :
+`timer-shutdown-enable` le réinstalle et l'arme.
+Quand une sauvegarde est en attente à l'extinction, le splash Plymouth (le logo
+Omarchy) n'est pas lancé : l'extinction reste sur la console, en mode texte, et
+affiche « extinction prolongée : sauvegarde en attente, merci de patienter » puis
+la progression de la sauvegarde. Cela passe par des conditions systemd posées
+dans `/etc/systemd/system/plymouth-{poweroff,reboot,halt,kexec}.service.d/` ;
+sans attente, le passage de relais habituel vers Plymouth est inchangé.
+`timer-shutdown-enable` les installe, `timer-shutdown-disable` les retire, et
+`timer-list` signale une installation qui ne les a pas encore.
 Le service de session utilise `PartOf=graphical-session.target` et exécute
 `backup-pending --session-end`, qui ne fait rien si un arrêt système est déjà en
 cours. Sans cette garde, la sauvegarde serait tuée par la limite d'arrêt de 5 s

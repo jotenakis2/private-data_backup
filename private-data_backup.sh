@@ -46,7 +46,7 @@ export LC_COLLATE=C
 #
 # Toute variable absente du fichier retombe sur `_config_defaults`.
 
-readonly VER="1.4"
+readonly VER="1.5"
 SCRIPTNAME="${0##*/}"
 SCRIPTNAME="${SCRIPTNAME%.sh}"
 readonly SCRIPTNAME
@@ -129,6 +129,7 @@ PENDING_DIR="${STATE_BASE}/${SCRIPTNAME}/pending"
 SYSTEM_UNIT_DIR="${PRIVATE_BACKUP_SYSTEM_UNIT_DIR:-/etc/systemd/system}"
 SYSTEM_UNIT_NAME="${SCRIPTNAME}-shutdown.service"
 SESSION_UNIT_NAME="${SCRIPTNAME}-session.service"
+PLYMOUTH_SPLASH_UNITS=(plymouth-poweroff.service plymouth-reboot.service plymouth-halt.service plymouth-kexec.service)
 EXTINCTION_SET=0
 EXTINCTION_VAL=0
 SHUTDOWN_RUN=0
@@ -2829,6 +2830,34 @@ _shutdown_unit_installed() {
 	[[ -f ${path} ]]
 }
 
+_plymouth_dropin_path() {
+	printf '%s/%s.d/%s.conf' "${SYSTEM_UNIT_DIR}" "${1}" "${SCRIPTNAME}"
+}
+
+_plymouth_dropin_installed() {
+	local unit="" file=""
+	for unit in "${PLYMOUTH_SPLASH_UNITS[@]}"; do
+		file="$(_plymouth_dropin_path "${unit}")"
+		[[ -f ${file} ]] || return 1
+	done
+	return 0
+}
+
+# Une sauvegarde en attente saute le splash Plymouth : l'extinction reste sur
+# la console en mode texte, où la progression est lisible. La condition d'unité
+# est évaluée au début de l'extinction, quand pending/ existe et n'est pas vide ;
+# sans attente, le splash (et le passage de relais Omarchy) reste inchangé.
+_plymouth_dropin_lines() {
+	local pending=""
+	pending="${PENDING_DIR}"
+	printf '%s\n' \
+		"# Généré par ${SCRIPTNAME} timer-shutdown-enable." \
+		"# Une sauvegarde est en attente à l'extinction : pas de splash Plymouth," \
+		"# extinction en mode texte pour afficher la progression." \
+		"[Unit]" \
+		"ConditionDirectoryNotEmpty=!${pending}"
+}
+
 _session_unit_path() {
 	local dir=""
 	dir="$(_timer_unit_dir)"
@@ -2844,8 +2873,8 @@ _session_unit_installed() {
 # Fin de session graphique (déconnexion) : le gestionnaire utilisateur reste
 # vivant avec linger, mais graphical-session.target s'arrête. Le drapeau
 # --session-end neutralise la sauvegarde si un arrêt système est en cours :
-# c'est alors le service système (ordonné avant la mort de la session et la
-# coupure réseau) qui s'en charge.
+# c'est alors le service système, arrêté après la session mais avant que le
+# NAS et le réseau ne soient démontés, qui s'en charge.
 _session_unit_lines() {
 	local script="" cfg=""
 	script="$(_systemd_quote "${SELF_PATH}")" || {
@@ -3352,7 +3381,15 @@ timer_list() {
 		if ! _shutdown_unit_installed || ! _session_unit_installed; then
 			_WARN "mode extinction utilisé mais service incomplet — ${SCRIPTNAME} timer-shutdown-enable"
 		else
-			_INFO "services d'extinction installés (session + système)"
+			local sysunit=""
+			sysunit="$(_shutdown_unit_path)"
+			if ! grep -q '^RemainAfterExit=yes' "${sysunit}" 2>/dev/null; then
+				_WARN "service d'extinction obsolète — relance ${SCRIPTNAME} timer-shutdown-enable"
+			elif ! _plymouth_dropin_installed; then
+				_WARN "splash Plymouth non désactivé pendant la sauvegarde — relance ${SCRIPTNAME} timer-shutdown-enable"
+			else
+				_INFO "services d'extinction installés (session + système)"
+			fi
 		fi
 	fi
 
@@ -3411,8 +3448,17 @@ backup_pending() {
 		return 0
 	fi
 	if ((SHUTDOWN_RUN == 1)); then
+		# Le service système n'a plus de ConditionPathIsMountPoint : une
+		# condition d'unité s'évaluait à son démarrage, c'est-à-dire à
+		# l'extinction, après le démontage du NAS. Ici, un NAS absent laisse
+		# l'attente en place pour une prochaine extinction.
+		if ! timeout "${NAS_TIMEOUT:-20}" findmnt -rn -M "${NAS}" -o TARGET >/dev/null 2>&1; then
+			_INFO "NAS non monté (${NAS}) — sauvegarde d'extinction abandonnée, attente conservée"
+			return 0
+		fi
 		STRICT_SKIP=1
 		_INFO "mode extinction : ${#noms[@]} profil(s) en attente"
+		_INFO "extinction prolongée : sauvegarde en attente, merci de patienter"
 	fi
 	for name in "${noms[@]}"; do
 		if ! _valid_profile_name "${name}" || ! _known_profile "${name}"; then
@@ -3457,9 +3503,24 @@ backup_pending() {
 }
 
 # Contenu du service système exécuté à l'extinction.
+# Le service reste armé pendant toute la session (Type=oneshot,
+# RemainAfterExit=yes, ExecStart=/bin/true) et la sauvegarde est son ExecStop.
+# C'est cet ExecStop qui donne un ordre fiable à l'extinction : les arrêts
+# s'ordonnent entre eux, alors qu'un service *lancé* par shutdown.target était
+# un job de démarrage, non ordonné contre les jobs d'arrêt : le montage NFS
+# était démonté avant l'évaluation de sa ConditionPathIsMountPoint (constaté
+# sur toutes les extinctions, unité « skipped, unmet condition check »).
+# Ordre voulu à l'extinction :
+#   user@<uid>.service (la session se ferme : l'application est fermée)
+#   -> ce service (sauvegarde, /home, le montage NFS et le réseau encore là)
+#   -> NetworkManager/iwd/network.target, le montage du NAS, remote-fs.target.
+# « Before=user@… » : l'arrêt de la session passe avant le nôtre.
+# « After=… » : le nôtre passe avant l'arrêt du réseau et du montage NFS
+# (l'ordre des arrêts est l'inverse de celui des démarrages). Les dépendances
+# par défaut placent ce service avant shutdown.target.
 _shutdown_unit_lines() {
 	local user="" group="" uid="" home="" state="" cfg="" script="" nas="" mount_unit=""
-	local env_home="" env_runtime="" env_state="" before="" condition=""
+	local env_home="" env_state="" after=""
 	local -a lines=()
 	user="$(_timer_user)"
 	group="$(id -gn "${user}" 2>/dev/null)" || group="${user}"
@@ -3480,59 +3541,49 @@ _shutdown_unit_lines() {
 	fi
 	nas="${NAS}"
 	env_home="$(_systemd_quote "HOME=${home}")" || return 1
-	env_runtime="$(_systemd_quote "XDG_RUNTIME_DIR=/run/user/${uid}")" || return 1
 	env_state="$(_systemd_quote "XDG_STATE_HOME=${state}")" || return 1
 	mount_unit=""
 	if [[ -n ${nas} ]] && command -v systemd-escape >/dev/null 2>&1; then
 		mount_unit="$(systemd-escape -p --suffix=mount "${nas}" 2>/dev/null)" || mount_unit=""
 	fi
-	# À l'extinction, systemd inverse l'ordre des dépendances : « After=X »
-	# placerait ce service APRÈS l'arrêt de X (c'est le défaut d'origine : la
-	# session et /run/user/<uid> étaient déjà détruits, d'où l'échec du verrou).
-	# « Before= » le fait tourner pendant que la session, /run/user/<uid>, le
-	# NAS et le réseau sont encore disponibles.
-	before="Before=shutdown.target umount.target"
-	before="${before} user@${uid}.service user-runtime-dir@${uid}.service"
-	before="${before} network.target NetworkManager.service iwd.service"
+	after="network.target network-online.target NetworkManager.service iwd.service remote-fs.target"
 	if [[ -n ${mount_unit} ]]; then
-		before="${before} ${mount_unit}"
-	fi
-	condition=""
-	if [[ -n ${nas} && ${nas} != *[[:space:]]* ]]; then
-		condition="ConditionPathIsMountPoint=${nas}"
+		after="${after} ${mount_unit}"
 	fi
 
 	lines=(
 		"[Unit]"
 		"Description=Sauvegardes private-data_backup en attente (extinction)"
-		"DefaultDependencies=no"
-	)
-	if [[ -n ${condition} ]]; then
-		lines+=("${condition}")
-	fi
-	lines+=(
-		"${before}"
+		"After=${after}"
+		"Before=user@${uid}.service"
 		""
 		"[Service]"
 		"Type=oneshot"
+		"RemainAfterExit=yes"
 		"User=${user}"
 		"Group=${group}"
 		"Environment=${env_home}"
-		"Environment=${env_runtime}"
 		"Environment=${env_state}"
 		"Environment=PRIVATE_BACKUP_STRICT_SKIP=1"
 		# Attente du verrou bornée : un autre profil en cours ne doit pas
 		# immobiliser l'extinction au-delà du garde-fou de temps.
 		"Environment=PRIVATE_BACKUP_LOCK_WAIT=60"
-		"ExecStart=${script}${cfg:+ --config ${cfg}} backup-pending --shutdown"
+		# Sans splash, la console affiche l'avancement de la sauvegarde.
+		"StandardOutput=journal+console"
+		"StandardError=journal+console"
+		# Pas de XDG_RUNTIME_DIR : /run/user/<uid> est déjà démonté quand ce
+		# service s'arrête (la session est partie) ; le verrou tombe alors
+		# dans ~/.local/state, sous /home qui est encore monté.
+		"ExecStart=/bin/true"
+		"ExecStop=${script}${cfg:+ --config ${cfg}} backup-pending --shutdown"
 		# Garde-fou : au-delà de 3 min (NAS muet, transfert bloqué…), systemd
 		# arrête le service et la procédure d'extinction continue.
-		"TimeoutStartSec=180"
+		"TimeoutStopSec=180"
 		"Nice=10"
 		"IOSchedulingClass=idle"
 		""
 		"[Install]"
-		"WantedBy=shutdown.target"
+		"WantedBy=multi-user.target"
 	)
 	printf '%s\n' "${lines[@]}"
 	_log "service d'extinction : NAS=${nas}"
@@ -3541,13 +3592,14 @@ _shutdown_unit_lines() {
 
 # Installe (root) le service systemd d'extinction.
 timer_shutdown_enable() {
-	local path="" spath="" dir="" tmp="" need_root=0 rc=0 out="" user=""
+	local path="" spath="" dir="" tmp="" tmpd="" need_root=0 rc=0 out="" user="" unit="" ddir=""
 	path="$(_shutdown_unit_path)"
 	spath="$(_session_unit_path)"
 	dir="${path%/*}"
 	if ((DRY_RUN == 1)); then
 		_INFO "installerait : ${path}"
 		_INFO "installerait : ${spath}"
+		_INFO "désactiverait Plymouth à l'extinction quand une sauvegarde est en attente"
 		return 0
 	fi
 	if ! _confirm "Installer le service d'extinction (root) ?"; then
@@ -3571,36 +3623,66 @@ timer_shutdown_enable() {
 		return 1
 	fi
 	chmod 644 -- "${tmp}" 2>/dev/null || true
+	tmpd="$(mktemp)" || {
+		rm -f -- "${tmp}"
+		return 1
+	}
+	if ! _plymouth_dropin_lines >"${tmpd}"; then
+		rm -f -- "${tmp}" "${tmpd}"
+		return 1
+	fi
+	chmod 644 -- "${tmpd}" 2>/dev/null || true
 	if ((need_root == 1)); then
-		# Une seule élévation : installation + daemon-reload + enable.
+		# Une seule élévation : installation (service + drop-ins Plymouth) +
+		# daemon-reload + enable.
 		local inst="" sc=""
 		inst="$(command -v install)" || inst="/usr/bin/install"
 		sc="$(command -v "${SYSTEMCTL_BIN}")" || sc="/usr/bin/systemctl"
 		# shellcheck disable=SC2016 # $1… sont lus par le bash lancé via pkexec
 		if ! out="$(pkexec /bin/bash -c '
 			set -u
-			"$1" -m 0644 "$2" "$3" || exit 1
-			"$4" daemon-reload || exit 1
-			"$4" enable "$5" || exit 1
-		' _ "${inst}" "${tmp}" "${path}" "${sc}" "${SYSTEM_UNIT_NAME}" 2>&1)"; then
+			inst="$1"; src="$2"; dst="$3"; dsrc="$4"; base="$5"; dname="$6"; sc="$7"; uname="$8"
+			shift 8
+			"$inst" -m 0644 "$src" "$dst" || exit 1
+			for unit in "$@"; do
+				"$inst" -d -m 0755 "$base/$unit.d" || exit 1
+				"$inst" -m 0644 "$dsrc" "$base/$unit.d/$dname" || exit 1
+			done
+			"$sc" daemon-reload || exit 1
+			"$sc" disable "$uname" 2>/dev/null || true
+			"$sc" enable --now "$uname" || exit 1
+		' _ "${inst}" "${tmp}" "${path}" "${tmpd}" "${SYSTEM_UNIT_DIR}" "${SCRIPTNAME}.conf" "${sc}" "${SYSTEM_UNIT_NAME}" "${PLYMOUTH_SPLASH_UNITS[@]}" 2>&1)"; then
 			_ERR "installation/activation du service refusée ou impossible"
 			[[ -n ${out} ]] && printf '%s\n' "${out}" >&2
-			rm -f -- "${tmp}"
+			rm -f -- "${tmp}" "${tmpd}"
 			return 1
 		fi
-		rm -f -- "${tmp}"
+		rm -f -- "${tmp}" "${tmpd}"
 	else
 		if ! install -m 0644 -- "${tmp}" "${path}" 2>/dev/null; then
 			_ERR "écriture impossible : ${path}"
-			rm -f -- "${tmp}"
+			rm -f -- "${tmp}" "${tmpd}"
 			return 1
 		fi
 		rm -f -- "${tmp}"
+		for unit in "${PLYMOUTH_SPLASH_UNITS[@]}"; do
+			ddir="${SYSTEM_UNIT_DIR}/${unit}.d"
+			if ! install -d -m 0755 -- "${ddir}" 2>/dev/null ||
+				! install -m 0644 -- "${tmpd}" "${ddir}/${SCRIPTNAME}.conf" 2>/dev/null; then
+				_ERR "écriture impossible : ${ddir}/${SCRIPTNAME}.conf"
+				rm -f -- "${tmpd}"
+				return 1
+			fi
+		done
+		rm -f -- "${tmpd}"
 		if ! "${SYSTEMCTL_BIN}" daemon-reload 2>/dev/null; then
 			_WARN "daemon-reload a échoué"
 			rc=1
 		fi
-		if ! "${SYSTEMCTL_BIN}" enable "${SYSTEM_UNIT_NAME}" 2>&1; then
+		# disable retire un lien d'une ancienne installation (shutdown.target)
+		# puis enable --now arme le service pour la prochaine extinction.
+		"${SYSTEMCTL_BIN}" disable "${SYSTEM_UNIT_NAME}" 2>/dev/null || true
+		if ! "${SYSTEMCTL_BIN}" enable --now "${SYSTEM_UNIT_NAME}" 2>&1; then
 			_ERR "activation du service d'extinction impossible"
 			return 1
 		fi
@@ -3608,21 +3690,23 @@ timer_shutdown_enable() {
 	user="$(_timer_user)"
 	_OK "service d'extinction installé : ${path}"
 	_OK "service de fin de session installé : ${spath}"
+	_INFO "extinction en mode texte si une sauvegarde est en attente (splash Plymouth désactivé)"
 	_INFO "exécution à la fin de session et à l'extinction, en tant que ${user}"
 	return "${rc}"
 }
 
 timer_shutdown_disable() {
-	local path="" spath="" dir="" need_root=0 rc=0 out="" sc=""
+	local path="" spath="" dir="" need_root=0 rc=0 out="" sc="" unit="" ddir=""
 	path="$(_shutdown_unit_path)"
 	spath="$(_session_unit_path)"
 	dir="${path%/*}"
-	if ! [[ -f ${path} ]] && ! _session_unit_installed; then
+	if [[ ! -f ${path} ]] && ! _session_unit_installed && ! _plymouth_dropin_installed; then
 		_INFO "service d'extinction déjà absent"
 		return 0
 	fi
 	if ((DRY_RUN == 1)); then
 		_INFO "désactiverait et supprimerait ${path}"
+		_INFO "retirerait les drop-ins Plymouth"
 		return 0
 	fi
 	if ! _confirm "Retirer les services d'extinction (root) ?"; then
@@ -3635,7 +3719,7 @@ timer_shutdown_disable() {
 		rm -f -- "${spath}" 2>/dev/null || _WARN "suppression du service de session impossible"
 		"${SYSTEMCTL_BIN}" --user daemon-reload 2>/dev/null || rc=1
 	fi
-	if [[ ! -f ${path} ]]; then
+	if [[ ! -f ${path} ]] && ! _plymouth_dropin_installed; then
 		_OK "service d'extinction retiré"
 		return "${rc}"
 	fi
@@ -3647,25 +3731,41 @@ timer_shutdown_disable() {
 			_ERR "pkexec introuvable : retire ${path} en root puis « systemctl disable ${SYSTEM_UNIT_NAME} »"
 			return 1
 		fi
-		# Une seule élévation : disable + suppression + daemon-reload.
+		# Une seule élévation : disable + suppression (service et drop-ins) +
+		# daemon-reload.
 		sc="$(command -v "${SYSTEMCTL_BIN}")" || sc="/usr/bin/systemctl"
 		# shellcheck disable=SC2016 # $1… sont lus par le bash lancé via pkexec
 		if ! out="$(pkexec /bin/bash -c '
 			set -u
-			"$1" disable "$2" 2>/dev/null || true
-			rm -f -- "$3" || exit 1
-			"$1" daemon-reload || exit 1
-		' _ "${sc}" "${SYSTEM_UNIT_NAME}" "${path}" 2>&1)"; then
+			sc="$1"; uname="$2"; unitfile="$3"; base="$4"; dname="$5"
+			shift 5
+			if [ -f "$unitfile" ]; then
+				"$sc" disable "$uname" 2>/dev/null || true
+			fi
+			rm -f -- "$unitfile" || exit 1
+			for unit in "$@"; do
+				rm -f -- "$base/$unit.d/$dname" || exit 1
+				rmdir -- "$base/$unit.d" 2>/dev/null || true
+			done
+			"$sc" daemon-reload || exit 1
+		' _ "${sc}" "${SYSTEM_UNIT_NAME}" "${path}" "${SYSTEM_UNIT_DIR}" "${SCRIPTNAME}.conf" "${PLYMOUTH_SPLASH_UNITS[@]}" 2>&1)"; then
 			_ERR "retrait du service refusé ou impossible"
 			[[ -n ${out} ]] && printf '%s\n' "${out}" >&2
 			return 1
 		fi
 	else
-		"${SYSTEMCTL_BIN}" disable "${SYSTEM_UNIT_NAME}" 2>/dev/null || _WARN "désactivation incomplète"
-		if ! rm -f -- "${path}"; then
-			_ERR "suppression impossible : ${path}"
-			return 1
+		if [[ -f ${path} ]]; then
+			"${SYSTEMCTL_BIN}" disable "${SYSTEM_UNIT_NAME}" 2>/dev/null || _WARN "désactivation incomplète"
+			if ! rm -f -- "${path}"; then
+				_ERR "suppression impossible : ${path}"
+				return 1
+			fi
 		fi
+		for unit in "${PLYMOUTH_SPLASH_UNITS[@]}"; do
+			ddir="${SYSTEM_UNIT_DIR}/${unit}.d"
+			rm -f -- "${ddir}/${SCRIPTNAME}.conf" 2>/dev/null || true
+			rmdir -- "${ddir}" 2>/dev/null || true
+		done
 		"${SYSTEMCTL_BIN}" daemon-reload 2>/dev/null || rc=1
 	fi
 	_OK "service d'extinction retiré"
@@ -3724,6 +3824,9 @@ timer_sync() {
 		selfq="$(_systemd_quote "${SELF_PATH}")" || selfq="${SELF_PATH//%/%%}"
 		if ! grep -qF "${selfq}" "${syspath}" 2>/dev/null; then
 			_WARN "le service d'extinction pointe vers un autre chemin — relance ${SCRIPTNAME} timer-shutdown-enable"
+		fi
+		if ! _plymouth_dropin_installed; then
+			_WARN "splash Plymouth non désactivé pendant la sauvegarde — relance ${SCRIPTNAME} timer-shutdown-enable"
 		fi
 	fi
 	return "${rc}"
