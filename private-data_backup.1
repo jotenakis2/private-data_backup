@@ -98,11 +98,16 @@ ouverte, source absente) fait échouer le service, visible dans
 .B timer-list
 et
 .BR "systemctl --user \-\-failed" .
+Au démarrage, il attend jusqu'à 2 minutes que le NAS soit monté (rattrapage
+d'un timer
+.BR Persistent=true
+avant le réseau et le montage) avant d'échouer.
 Avec
 .BR \-\-extinction ,
-une sauvegarde impossible est reportée (notification bureau) et retentée à la
-fermeture de session, à l'extinction ou au redémarrage, via le service système
-installé par
+une sauvegarde impossible est reportée (notification bureau, ligne
+« sauvegarde reportée à l'extinction : PROFIL (raison) » dans le journal du
+service), le service sort en code 0, et elle est retentée à la fermeture de
+session, à l'extinction ou au redémarrage, via le service système installé par
 .BR timer-shutdown-enable .
 .TP
 .B timer-add \fIPROFIL hebdomadaire JOUR HH:MM\fR
@@ -124,8 +129,9 @@ timer).
 .TP
 .B timer-sync
 Régénère le service partagé des planifications (chemin absolu du script,
-fichier de configuration, attente du verrou, mode strict) sans toucher aux
-horaires. À lancer après une mise à jour de l'outil.
+fichier de configuration, attente du verrou, attente du NAS au démarrage,
+mode strict) sans toucher aux horaires. À lancer après une mise à jour de
+l'outil.
 .TP
 .B timer-shutdown-enable
 Installe (root, via

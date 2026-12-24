@@ -69,6 +69,11 @@ NAS_TIMEOUT=20
 # planifiés la portent à 2 h pour que des timers simultanés s'enchaînent au
 # lieu d'échouer.
 LOCK_WAIT="${PRIVATE_BACKUP_LOCK_WAIT:-0}"
+# Attente du montage du NAS avant d'abandonner (secondes). 0 = échec immédiat.
+# Les services planifiés la portent à 120 s : au démarrage, un timer en
+# rattrapage (Persistent=true) peut se déclencher avant que le réseau et
+# SmartMount n'aient monté le NAS.
+NAS_WAIT="${PRIVATE_BACKUP_NAS_WAIT:-0}"
 # Mode strict : un profil ignoré (application ouverte, source absente) compte
 # comme un échec. Activé par les services systemd planifiés, pour que
 # systemd/journal/timer-list signalent une sauvegarde non effectuée.
@@ -139,6 +144,8 @@ SNAPSHOT_MODE="auto"
 
 # Archives découvertes : triées par groupe puis date décroissante.
 declare -a ARCH_GROUP=() ARCH_DT=() ARCH_PATH=() ARCH_SIZE=()
+# Profils dont la sauvegarde a été reportée à l'extinction (dernier backup).
+declare -A DEFERRED_PROFILES=()
 
 # Sorties de `_parse_archive`.
 ARCH_PROFILE=""
@@ -603,6 +610,10 @@ _config_validate() {
 		_ERR "NAS_TIMEOUT doit être un entier >= 1 (reçu : ${NAS_TIMEOUT})"
 		errs=1
 	fi
+	if [[ ! ${NAS_WAIT} =~ ^[0-9]+$ ]]; then
+		_ERR "PRIVATE_BACKUP_NAS_WAIT doit être un entier >= 0 (reçu : ${NAS_WAIT})"
+		errs=1
+	fi
 	if [[ ${ENCRYPT} == "age" ]] && [[ -z ${AGE_IDENTITY} ]]; then
 		_ERR "ENCRYPT=age : AGE_IDENTITY est vide (clé privée pour vérifier/restaurer)"
 		errs=1
@@ -847,6 +858,10 @@ _show_log_tail() {
 # NAS
 # =============================================================================
 
+_nas_mounted() {
+	timeout "${NAS_TIMEOUT}" findmnt -rn -M "${NAS}" -o TARGET >/dev/null 2>&1
+}
+
 _check_nas() {
 	# Garde-fou : une configuration vide ne doit jamais produire NAS_MOUNT="/".
 	if [[ -z ${NAS} ]] || [[ -z ${BACKUP_SUBDIR} ]]; then
@@ -867,11 +882,25 @@ _check_nas() {
 		return 1
 	fi
 
-	if ! timeout "${NAS_TIMEOUT}" findmnt -rn -M "${NAS}" -o TARGET >/dev/null 2>&1; then
-		_ERR "NAS non monté : ${NAS} n'est pas un point de montage"
-		return 1
+	if _nas_mounted; then
+		return 0
 	fi
-	return 0
+	if ((NAS_WAIT > 0)); then
+		local start="${SECONDS}" deadline=$((SECONDS + NAS_WAIT)) waited=0
+		_INFO "NAS non monté (${NAS}) — attente du montage (${NAS_WAIT} s max)"
+		_log "attente du montage du NAS ${NAS} (max ${NAS_WAIT} s)"
+		while ((SECONDS < deadline)); do
+			sleep 1
+			if _nas_mounted; then
+				waited=$((SECONDS - start))
+				_INFO "NAS monté après ${waited} s"
+				_log "NAS monté : ${NAS} (après ${waited} s)"
+				return 0
+			fi
+		done
+	fi
+	_ERR "NAS non monté : ${NAS} n'est pas un point de montage"
+	return 1
 }
 
 # Variante pour les commandes qui écrivent sur le NAS.
@@ -1669,7 +1698,9 @@ _backup_one() {
 	cmd="${COMMANDS[${profil}]:-}"
 	if [[ -n ${cmd} ]] && pgrep -x -- "${cmd}" >/dev/null 2>&1; then
 		_WARN "${profil} : ${cmd} est en cours d'exécution — ferme-le puis relance"
-		_pending_add "${profil}" "${cmd} est en cours d'exécution"
+		if _pending_add "${profil}" "${cmd} est en cours d'exécution"; then
+			return 4
+		fi
 		return 3
 	fi
 
@@ -1731,7 +1762,8 @@ _backup_one() {
 backup() {
 	local -a wanted=("${@}")
 	local -a profils=()
-	local profil p explicit rc_one rc=0 skipped=0 done_count=0
+	local profil p explicit rc_one rc=0 skipped=0 done_count=0 deferred=0
+	DEFERRED_PROFILES=()
 
 	_check_nas_rw || return 1
 	_check_nas_perms
@@ -1798,6 +1830,11 @@ backup() {
 		rc_one=$?
 		case "${rc_one}" in
 		0) done_count=$((done_count + 1)) ;;
+		4)
+			# Reporté à l'extinction : ce n'est pas un échec du service.
+			deferred=$((deferred + 1))
+			DEFERRED_PROFILES[${profil}]=1
+			;;
 		3)
 			if ((STRICT_SKIP == 1)); then
 				# Planifié : une sauvegarde non faite doit être visible.
@@ -1815,7 +1852,7 @@ backup() {
 	done
 
 
-	local c_done="" c_skip=""
+	local c_done="" c_skip="" c_def=""
 	if ((DRY_RUN == 1)); then
 		c_done="$(_count "${done_count}" "sauvegarde prévue" "sauvegardes prévues")"
 		c_skip="$(_count "${skipped}" ignoré ignorés)"
@@ -1826,8 +1863,14 @@ backup() {
 
 	c_done="$(_count "${done_count}" sauvegardée sauvegardées)"
 	c_skip="$(_count "${skipped}" ignorée ignorées)"
-	printf '\n%bBilan%b : %s, %s, %d en échec\n' \
-		"${C_BOLD}" "${C_RESET}" "${c_done}" "${c_skip}" "${FAILURES}"
+	if ((deferred > 0)); then
+		c_def="$(_count "${deferred}" "reportée à l'extinction" "reportées à l'extinction")"
+		printf '\n%bBilan%b : %s, %s, %s, %d en échec\n' \
+			"${C_BOLD}" "${C_RESET}" "${c_done}" "${c_skip}" "${c_def}" "${FAILURES}"
+	else
+		printf '\n%bBilan%b : %s, %s, %d en échec\n' \
+			"${C_BOLD}" "${C_RESET}" "${c_done}" "${c_skip}" "${FAILURES}"
+	fi
 	if ((FAILURES > 0)); then
 		_show_log_tail
 		return 1
@@ -2750,6 +2793,7 @@ _timer_write_service() {
 		"[Service]" \
 		"Type=oneshot" \
 		"Environment=PRIVATE_BACKUP_LOCK_WAIT=7200" \
+		"Environment=PRIVATE_BACKUP_NAS_WAIT=120" \
 		"Environment=PRIVATE_BACKUP_STRICT_SKIP=1" \
 		"ExecStart=${script} ${cfgexec}backup %i" \
 		"TimeoutStartSec=12h" \
@@ -3029,12 +3073,18 @@ _pending_list() {
 }
 
 # Marque un profil pour une tentative à l'extinction (si son timer l'autorise).
+# Codes : 0 = report armé (ou déjà armé), 1 = échec d'armement,
+# 2 = report impossible (mode extinction désactivé ou dry-run).
 _pending_add() {
 	local name="${1}" reason="${2}" file="" tmp="" state=""
-	((DRY_RUN == 1)) && return 0
-	_timer_extinction "${name}" || return 0
-	file="$(_pending_file "${name}")" || return 0
-	[[ -f ${file} ]] && return 0
+	((DRY_RUN == 1)) && return 2
+	_timer_extinction "${name}" || return 2
+	file="$(_pending_file "${name}")" || return 2
+	if [[ -f ${file} ]]; then
+		_log "sauvegarde reportée à l'extinction : ${name} (${reason})"
+		_INFO "sauvegarde reportée à l'extinction : ${name} (${reason})"
+		return 0
+	fi
 	state="${PENDING_DIR%/*}"
 	if ! mkdir -p -- "${PENDING_DIR}" 2>/dev/null; then
 		_WARN "${name} : dossier d'attente inaccessible (${PENDING_DIR})"
@@ -3056,6 +3106,7 @@ _pending_add() {
 		return 1
 	fi
 	_log "sauvegarde reportée à l'extinction : ${name} (${reason})"
+	_INFO "sauvegarde reportée à l'extinction : ${name} (${reason})"
 	_notify "Sauvegarde reportée" \
 		"${name} : ${reason}. Elle sera tentée à la fermeture de session."
 	return 0
@@ -3404,6 +3455,9 @@ timer_list() {
 		if ! grep -qF "PRIVATE_BACKUP_STRICT_SKIP=1" "${file}" 2>/dev/null; then
 			_WARN "service généré avant le mode strict — relance ${SCRIPTNAME} timer-sync"
 		fi
+		if ! grep -qF "PRIVATE_BACKUP_NAS_WAIT=" "${file}" 2>/dev/null; then
+			_WARN "service généré sans attente du NAS au démarrage — relance ${SCRIPTNAME} timer-sync"
+		fi
 	fi
 	local cn=""
 	cn="$(_count "${n}" "planification enregistrée" "planifications enregistrées")"
@@ -3488,7 +3542,9 @@ backup_pending() {
 		fi
 		backup "${name}"
 		r=$?
-		if ((r == 0)); then
+		if ((r == 0)) && [[ -n "${DEFERRED_PROFILES[${name}]:-}" ]]; then
+			_INFO "${name} : sauvegarde reportée à l'extinction — attente conservée"
+		elif ((r == 0)); then
 			_pending_clear "${name}"
 			done_count=$((done_count + 1))
 		else

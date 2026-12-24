@@ -118,10 +118,15 @@ Le service sort alors en code 1, `timer-list` affiche `exit-code` et
 silencieuse. Les exécutions manuelles gardent le comportement souple
 (profil ignoré, code 0).
 
+Au démarrage, un timer en rattrapage (`Persistent=true`) peut se déclencher
+avant que le réseau et le montage du NAS soient prêts : le service planifié
+attend jusqu'à 2 minutes que le NAS soit monté avant d'abandonner. Passé ce
+délai, l'échec reste visible en mode strict.
+
 `timer-sync` régénère le service partagé (chemin absolu du script, fichier de
-configuration, attente du verrou, mode strict) sans modifier les
-planifications. À lancer après une mise à jour de l'outil ; `timer-list` le
-rappelle si le service est obsolète.
+configuration, attente du verrou, attente du NAS au démarrage, mode strict)
+sans modifier les planifications. À lancer après une mise à jour de l'outil ;
+`timer-list` le rappelle si le service est obsolète.
 
 ### Mode extinction (par planification)
 
@@ -136,8 +141,7 @@ private-data_backup.sh timer-add BRAVE quotidien 18:30 --no-extinction
 Avec `--extinction` :
 
 1. la sauvegarde planifiée est **reportée** (fichier d'attente dans
-   `~/.local/state/private-data_backup/pending/`) et une **notification
-   bureau** est envoyée ;
+   `~/.local/state/private-data_backup/pending/`) ; signalée dans le journal du service (`sauvegarde reportée à l'extinction : PROFIL (raison)`) et par notification bureau ; le service planifié sort alors en code 0 (un report n'est pas un échec) ;
 2. deux services installés une fois avec
    `private-data_backup.sh timer-shutdown-enable` : un service utilisateur
    (`backup-pending --session-end`) à la fin de la session graphique
