@@ -46,7 +46,7 @@ export LC_COLLATE=C
 #
 # Toute variable absente du fichier retombe sur `_config_defaults`.
 
-readonly VER="1.5"
+readonly VER="1.6"
 SCRIPTNAME="${0##*/}"
 SCRIPTNAME="${SCRIPTNAME%.sh}"
 readonly SCRIPTNAME
